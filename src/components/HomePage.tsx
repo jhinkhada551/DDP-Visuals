@@ -247,7 +247,7 @@ export function HomePage() {
         <div className="footer__top">
           <Brand />
           <p>A browser music visualizer studio by DJ ROTBART. Built for artists who move faster than their plugins.</p>
-          <div className="footer__links"><a href="#templates">Templates</a><a href="#features">Studio</a><a href="#workflow">Workflow</a><a href="#/studio">Open studio</a></div>
+          <div className="footer__links"><a href="#templates">Templates</a><a href="#features">Studio</a><a href="#workflow">Workflow</a><a href="#/studio">Open studio</a><a href="#/dashboard">My Dashboard</a><a href="#/admin">Admin</a></div>
         </div>
         <div className="footer__bottom">
           <span>© 2026 DD PROD VISUALS</span>

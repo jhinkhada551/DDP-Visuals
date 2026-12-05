@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { LogIn, LogOut, User, FolderOpen, Save, Trash2 } from 'lucide-react';
+import { LogIn, LogOut, User, FolderOpen, Save, Trash2, LayoutDashboard } from 'lucide-react';
 import { useUser } from '../userStore';
 import { deleteUserProject, getUserProject, listUserProjects, saveUserProject, userConfirm } from '../api';
 import { useStudio, normalizeProject } from '../store';
@@ -103,9 +103,11 @@ export function UserAuth() {
     <>
       {user ? (
         <div className="user-auth">
+          <a className="btn btn--ghost btn--sm" href="#/dashboard" title="My dashboard"><LayoutDashboard size={14} /> Dashboard</a>
           <button className="btn btn--ghost btn--sm" onClick={() => setProjectsOpen(true)} title="My projects"><FolderOpen size={14} /> Projects</button>
           <button className="btn btn--ghost btn--sm" onClick={() => void saveCurrent()} disabled={busy} title="Save to my projects"><Save size={14} /></button>
           <span className="user-chip"><User size={13} /> {user.username}</span>
+          <a className="icon-btn" href="#/dashboard" title="My dashboard"><LayoutDashboard size={14} /></a>
           <button className="icon-btn" onClick={() => void logout()} title="Logout"><LogOut size={14} /></button>
         </div>
       ) : (

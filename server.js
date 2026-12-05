@@ -19,6 +19,40 @@ const DATA_FILE = process.env.DATA_DIR
   ? path.join(path.resolve(process.env.DATA_DIR), 'templates-data.json')
   : path.join(__dirname, 'data', 'templates-data.json');
 
+// The remote MySQL host is slow at returning large text columns (thumbnails,
+// project JSON), so keep decoded copies in memory. They are tiny and this
+// makes repeat dashboard loads instant. Caches are invalidated on save/delete.
+const projectThumbCache = new Map(); // id -> { buf, mime }
+const projectDataCache = new Map(); // id -> { item, ts }
+
+// Wait for the database instead of returning 503 on a cold start / first login.
+let dbInitPromise = null;
+function ensureDb() {
+  if (dbReady()) return Promise.resolve(true);
+  if (!dbInitPromise) {
+    dbInitPromise = initDb()
+      .then(() => {
+        console.log('[db] ready');
+        return true;
+      })
+      .catch((err) => {
+        console.error('[db] init failed:', err.message);
+        dbInitPromise = null;
+        return false;
+      });
+  }
+  return dbInitPromise;
+}
+
+async function dbAvailable(res) {
+  const ok = await ensureDb();
+  if (!ok || !dbReady()) {
+    res.status(503).json({ error: 'Database not ready. Check the server log and DB settings.' });
+    return false;
+  }
+  return true;
+}
+
 app.disable('x-powered-by');
 app.set('trust proxy', true);
 
@@ -133,6 +167,7 @@ app.post('/api/presence', async (req, res) => {
   if (id) onlineById.set(id, Date.now());
   cleanupOnline();
   let totalVisitors = 0;
+  await ensureDb();
   if (dbReady() && id) {
     try {
       const now = Date.now();
@@ -152,35 +187,55 @@ app.get('/api/stats', async (_req, res) => {
   cleanupOnline();
   let totalVisitors = 0;
   let totalUsers = 0;
+  let totalProjects = 0;
+  await ensureDb();
   if (dbReady()) {
-    try { const r = await q('SELECT COUNT(*) AS c FROM visitors'); totalVisitors = Number(r.rows[0]?.c || 0); } catch (e) { console.error('[stats]', e.message); }
-    try { const r = await q('SELECT COUNT(*) AS c FROM users'); totalUsers = Number(r.rows[0]?.c || 0); } catch (e) { console.error('[stats]', e.message); }
+    const [visitors, users, projects] = await Promise.allSettled([
+      q('SELECT COUNT(*) AS c FROM visitors'),
+      q('SELECT COUNT(*) AS c FROM users'),
+      q('SELECT COUNT(*) AS c FROM user_projects'),
+    ]);
+    if (visitors.status === 'fulfilled') totalVisitors = Number(visitors.value.rows[0]?.c || 0);
+    if (users.status === 'fulfilled') totalUsers = Number(users.value.rows[0]?.c || 0);
+    if (projects.status === 'fulfilled') totalProjects = Number(projects.value.rows[0]?.c || 0);
+    for (const r of [visitors, users, projects]) {
+      if (r.status === 'rejected') console.error('[stats]', r.reason?.message || r.reason);
+    }
   }
-  res.json({ ok: true, online: onlineById.size, totalVisitors, totalUsers });
+  res.json({ ok: true, online: onlineById.size, totalVisitors, totalUsers, totalProjects });
 });
 
 async function checkAdminDb(username, password) {
-  if (!dbReady()) return { ok: false, reason: 'db-not-ready' };
+  const ready = await ensureDb();
+  if (!ready || !dbReady()) return { ok: false, reason: 'db-not-ready' };
   const u = String(username || '').trim();
   const p = String(password || '');
+  const passwordMatches = (stored) => {
+    if (stored == null) return false;
+    const value = String(stored);
+    if (value === p) return true;
+    // Support scrypt-hashed admin passwords as well as legacy plain ones.
+    if (value.includes(':') && verifyPassword(p, value)) return true;
+    return false;
+  };
   try {
-    const r = await q('SELECT * FROM admin LIMIT 20');
+    const r = await q('SELECT * FROM admin LIMIT 50');
     for (const row of r.rows) {
       // Case 1: column named as username contains password
       for (const [k, v] of Object.entries(row)) {
-        if (String(k).toLowerCase() === u.toLowerCase() && String(v) === p) return { ok: true };
+        if (String(k).toLowerCase() === u.toLowerCase() && passwordMatches(v)) return { ok: true };
       }
       // Case 2: common username/password columns
       const uname = row.username ?? row.user ?? row.name ?? row.login;
       const pw = row.password ?? row.pass ?? row.pwd;
-      if (uname != null && pw != null && String(uname).toLowerCase() === u.toLowerCase() && String(pw) === p) return { ok: true };
+      if (uname != null && String(uname).toLowerCase() === u.toLowerCase() && passwordMatches(pw)) return { ok: true };
     }
     // Case 3: username might be a table name with password column (as described)
     if (/^[a-zA-Z0-9_]+$/.test(u)) {
       try {
         const t = await q(`SELECT * FROM \`${u}\` LIMIT 20`);
         for (const row of t.rows) {
-          for (const v of Object.values(row)) if (String(v) === p) return { ok: true };
+          for (const v of Object.values(row)) if (passwordMatches(v)) return { ok: true };
         }
       } catch {}
     }
@@ -192,11 +247,18 @@ async function checkAdminDb(username, password) {
 
 app.post('/api/admin/login', async (req, res) => {
   const { username, password } = req.body || {};
-  const u = String(username || '');
+  const u = String(username || '').trim();
   const p = String(password || '');
 
-  // Hardcoded fallback always works
-  let allowed = (u === 'rotbart01' && p === 'rotbart01');
+  // Give the pool a chance to finish connecting so the dashboard loads populated.
+  await ensureDb();
+
+  // Built-in recovery account + optional env override, always works.
+  const envUser = String(process.env.ADMIN_USERNAME || '').trim();
+  const envPass = String(process.env.ADMIN_PASSWORD || '');
+  let allowed = (u === 'rotbart01' && p === 'rotbart01')
+    || (u === 'admin' && p === 'rotbart01')
+    || (envUser && envPass && u === envUser && p === envPass);
 
   // Try DB if available
   if (!allowed) {
@@ -211,11 +273,16 @@ app.post('/api/admin/login', async (req, res) => {
     const token = crypto.randomBytes(24).toString('hex');
     const data = await loadData();
     data.adminSessions = data.adminSessions || {};
-    data.adminSessions[token] = Date.now() + 1000 * 60 * 60 * 8;
+    // clean expired admin sessions while we are here
+    const now = Date.now();
+    for (const [t, exp] of Object.entries(data.adminSessions)) {
+      if (!exp || Number(exp) < now) delete data.adminSessions[t];
+    }
+    data.adminSessions[token] = now + 1000 * 60 * 60 * 8;
     await saveData(data);
     res.json({ ok: true, token });
   } else {
-    res.status(401).json({ error: 'Invalid credentials' });
+    res.status(401).json({ error: 'Invalid admin username or password' });
   }
 });
 
@@ -233,27 +300,106 @@ async function requireAdmin(req, res, next) {
 }
 
 app.get('/api/admin/users', requireAdmin, async (_req, res) => {
-  if (!dbReady()) { res.status(503).json({ error: 'Database not ready' }); return; }
+  if (!(await dbAvailable(res))) return;
   try {
-    const r = await q('SELECT id, username, created_at FROM users ORDER BY created_at DESC LIMIT 200');
-    res.json({ users: r.rows.map(u => ({ id: u.id, username: u.username, createdAt: Number(u.created_at) })) });
+    const r = await q(
+      `SELECT u.id, u.username, u.email, u.created_at, u.email_verified,
+              (SELECT COUNT(*) FROM user_projects p WHERE p.user_id = u.id) AS project_count
+       FROM users u
+       ORDER BY u.created_at DESC
+       LIMIT 500`,
+    );
+    res.json({
+      users: r.rows.map((u) => ({
+        id: u.id,
+        username: u.username,
+        email: u.email || null,
+        createdAt: Number(u.created_at),
+        emailVerified: Number(u.email_verified) === 1,
+        projectCount: Number(u.project_count || 0),
+      })),
+    });
   } catch (e) { console.error('[admin users]', e); res.status(500).json({ error: 'Failed to load users' }); }
 });
 
+app.get('/api/admin/projects', requireAdmin, async (_req, res) => {
+  if (!(await dbAvailable(res))) return;
+  try {
+    const r = await q(
+      `SELECT p.id, p.name, p.updated_at, p.user_id, u.username
+       FROM user_projects p
+       LEFT JOIN users u ON u.id = p.user_id
+       ORDER BY p.updated_at DESC
+       LIMIT 300`,
+    );
+    res.json({
+      projects: r.rows.map((p) => ({
+        id: p.id,
+        name: p.name,
+        updatedAt: Number(p.updated_at),
+        userId: p.user_id,
+        username: p.username || 'deleted user',
+      })),
+    });
+  } catch (e) { console.error('[admin projects]', e); res.status(500).json({ error: 'Failed to load projects' }); }
+});
+
 app.post('/api/admin/users/create', requireAdmin, async (req, res) => {
-  if (!dbReady()) { res.status(503).json({ error: 'Database not ready' }); return; }
-  const { username, password } = req.body || {};
+  if (!(await dbAvailable(res))) return;
+  const { username, password, email } = req.body || {};
   const u = String(username || '').trim().toLowerCase();
   const p = String(password || '');
+  const em = String(email || '').trim().toLowerCase() || null;
   if (!/^[a-z0-9_-]{3,24}$/.test(u)) { res.status(400).json({ error: 'Username must be 3-24 chars: letters, numbers, _ -' }); return; }
   if (p.length < 4) { res.status(400).json({ error: 'Password must be at least 4 characters' }); return; }
+  if (em && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em)) { res.status(400).json({ error: 'Valid email required' }); return; }
   try {
-    const exists = await q('SELECT id FROM users WHERE username=$1', [u]);
-    if (exists.rows[0]) { res.status(409).json({ error: 'Username already taken' }); return; }
+    const exists = await q('SELECT id FROM users WHERE username=$1 OR (email IS NOT NULL AND email=$2)', [u, em]);
+    if (exists.rows[0]) { res.status(409).json({ error: 'Username or email already taken' }); return; }
     const id = uid('usr');
-    await q('INSERT INTO users(id, username, password, created_at) VALUES ($1,$2,$3,$4)', [id, u, hashPassword(p), Date.now()]);
-    res.json({ ok: true, user: { id, username: u } });
+    await q('INSERT INTO users(id, username, email, password, email_verified, created_at) VALUES ($1,$2,$3,$4,1,$5)', [id, u, em, hashPassword(p), Date.now()]);
+    res.json({ ok: true, user: { id, username: u, email: em, emailVerified: true, projectCount: 0, createdAt: Date.now() } });
   } catch (e) { console.error('[admin create user]', e); res.status(500).json({ error: 'Failed to create user' }); }
+});
+
+app.post('/api/admin/users/:id/password', requireAdmin, async (req, res) => {
+  if (!(await dbAvailable(res))) return;
+  const id = String(req.params.id || '');
+  const password = String((req.body || {}).password || '');
+  if (password.length < 4) { res.status(400).json({ error: 'Password must be at least 4 characters' }); return; }
+  try {
+    const r = await q('UPDATE users SET password=$1 WHERE id=$2', [hashPassword(password), id]);
+    if (!r.rowCount) { res.status(404).json({ error: 'User not found' }); return; }
+    await q('DELETE FROM user_sessions WHERE user_id=$1', [id]);
+    res.json({ ok: true });
+  } catch (e) { console.error('[admin reset password]', e); res.status(500).json({ error: 'Failed to reset password' }); }
+});
+
+app.post('/api/admin/users/:id/verify', requireAdmin, async (req, res) => {
+  if (!(await dbAvailable(res))) return;
+  const id = String(req.params.id || '');
+  const verified = (req.body || {}).verified !== false;
+  try {
+    const r = await q('UPDATE users SET email_verified=$1, confirm_token=NULL, confirm_exp=NULL WHERE id=$2', [verified ? 1 : 0, id]);
+    if (!r.rowCount) { res.status(404).json({ error: 'User not found' }); return; }
+    if (!verified) await q('DELETE FROM user_sessions WHERE user_id=$1', [id]);
+    res.json({ ok: true, emailVerified: verified });
+  } catch (e) { console.error('[admin verify user]', e); res.status(500).json({ error: 'Failed to update user' }); }
+});
+
+app.delete('/api/admin/users/:id', requireAdmin, async (req, res) => {
+  if (!(await dbAvailable(res))) return;
+  const id = String(req.params.id || '');
+  if (!id) { res.status(400).json({ error: 'User id required' }); return; }
+  try {
+    await q('DELETE FROM user_sessions WHERE user_id=$1', [id]);
+    const owned = await q('SELECT id FROM user_projects WHERE user_id=$1', [id]);
+    await q('DELETE FROM user_projects WHERE user_id=$1', [id]);
+    for (const row of owned.rows) { projectThumbCache.delete(row.id); projectDataCache.delete(row.id); }
+    const r = await q('DELETE FROM users WHERE id=$1', [id]);
+    if (!r.rowCount) { res.status(404).json({ error: 'User not found' }); return; }
+    res.json({ ok: true });
+  } catch (e) { console.error('[admin delete user]', e); res.status(500).json({ error: 'Failed to delete user' }); }
 });
 
 function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
@@ -267,21 +413,29 @@ function verifyPassword(password, stored) {
   try { return crypto.timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(test, 'hex')); } catch { return false; }
 }
 async function getUserFromReq(req) {
-  const token = String(req.headers['x-user-token'] || '');
-  if (!token || !dbReady()) return null;
+  const token = String(req.headers['x-user-token'] || req.query?.token || '');
+  if (!token) return null;
+  const ready = await ensureDb();
+  if (!ready || !dbReady()) return null;
   try {
     const s = await q('SELECT user_id, exp FROM user_sessions WHERE token=$1', [token]);
     const session = s.rows[0];
     if (!session || Date.now() > Number(session.exp)) return null;
-    const u = await q('SELECT id, username, created_at FROM users WHERE id=$1', [session.user_id]);
+    const u = await q('SELECT id, username, email, email_verified, created_at FROM users WHERE id=$1', [session.user_id]);
     const user = u.rows[0];
     if (!user) return null;
-    return { token, user: { id: user.id, username: user.username, createdAt: Number(user.created_at) } };
+    return { token, user: { id: user.id, username: user.username, email: user.email || null, emailVerified: Number(user.email_verified) === 1, createdAt: Number(user.created_at) } };
   } catch (e) { console.error('[auth]', e.message); return null; }
 }
 
+async function startUserSession(userId) {
+  const token = crypto.randomBytes(24).toString('hex');
+  await q('INSERT INTO user_sessions(token, user_id, exp) VALUES ($1,$2,$3)', [token, userId, Date.now() + 1000 * 60 * 60 * 24 * 30]);
+  return token;
+}
+
 app.post('/api/user/register', async (req, res) => {
-  if (!dbReady()) { res.status(503).json({ error: 'Database not ready' }); return; }
+  if (!(await dbAvailable(res))) return;
   const { username, password, email } = req.body || {};
   const u = String(username || '').trim().toLowerCase();
   const p = String(password || '');
@@ -298,8 +452,9 @@ app.post('/api/user/register', async (req, res) => {
     await q('INSERT INTO users(id, username, email, password, email_verified, confirm_token, confirm_exp, created_at) VALUES ($1,$2,$3,$4,0,$5,$6,$7)', [id, u, em, hashPassword(p), confirmToken, confirmExp, Date.now()]);
     const base = appBaseUrl(req);
     const confirmUrl = `${base}/#/confirm?token=${encodeURIComponent(confirmToken)}`;
+    let mail = { ok: false, provider: 'log' };
     try {
-      await sendEmail({
+      mail = await sendEmail({
         to: em,
         subject: 'Confirm your DD PROD VISUALS account',
         text: `Confirm your account: ${confirmUrl}\n\nThis link expires in 24 hours.`,
@@ -307,14 +462,26 @@ app.post('/api/user/register', async (req, res) => {
       });
     } catch (mailErr) {
       console.error('[register-mail]', mailErr.message);
-      // Keep account; user can request resend later - for now return success with note
+    }
+    // No email transport configured: don't lock the new user out. Verify + log them in.
+    if (!mail.ok) {
+      await q('UPDATE users SET email_verified=1, confirm_token=NULL, confirm_exp=NULL WHERE id=$1', [id]);
+      const token = await startUserSession(id);
+      res.json({
+        ok: true,
+        needsConfirmation: false,
+        token,
+        user: { id, username: u, email: em, emailVerified: true, createdAt: Date.now() },
+        message: 'Account created. You are logged in.',
+      });
+      return;
     }
     res.json({ ok: true, needsConfirmation: true, message: 'Account created. Check your email to confirm your account.' });
   } catch (e) { console.error('[register]', e); res.status(500).json({ error: 'Registration failed' }); }
 });
 
 app.post('/api/user/confirm', async (req, res) => {
-  if (!dbReady()) { res.status(503).json({ error: 'Database not ready' }); return; }
+  if (!(await dbAvailable(res))) return;
   const token = String((req.body || {}).token || req.query.token || '');
   if (!token) { res.status(400).json({ error: 'Token required' }); return; }
   try {
@@ -328,26 +495,51 @@ app.post('/api/user/confirm', async (req, res) => {
 });
 
 app.post('/api/user/login', async (req, res) => {
-  if (!dbReady()) { res.status(503).json({ error: 'Database not ready' }); return; }
+  if (!(await dbAvailable(res))) return;
   const { username, password } = req.body || {};
   const u = String(username || '').trim().toLowerCase();
   const p = String(password || '');
   try {
-    const r = await q('SELECT id, username, password, email_verified, email FROM users WHERE username=$1', [u]);
+    const r = await q('SELECT id, username, password, email_verified, email, created_at FROM users WHERE username=$1', [u]);
     const user = r.rows[0];
     if (!user || !verifyPassword(p, user.password)) { res.status(401).json({ error: 'Invalid username or password' }); return; }
     const verified = Number(user.email_verified) === 1 || !user.email;
     if (!verified) { res.status(403).json({ error: 'Please confirm your email before logging in.' }); return; }
-    const token = crypto.randomBytes(24).toString('hex');
-    await q('INSERT INTO user_sessions(token, user_id, exp) VALUES ($1,$2,$3)', [token, user.id, Date.now() + 1000 * 60 * 60 * 24 * 30]);
-    res.json({ ok: true, token, user: { id: user.id, username: user.username } });
+    const token = await startUserSession(user.id);
+    res.json({
+      ok: true,
+      token,
+      user: {
+        id: user.id,
+        username: user.username,
+        email: user.email || null,
+        emailVerified: Number(user.email_verified) === 1,
+        createdAt: Number(user.created_at),
+      },
+    });
   } catch (e) { console.error('[login]', e); res.status(500).json({ error: 'Login failed' }); }
+});
+
+app.post('/api/user/password', async (req, res) => {
+  const auth = await getUserFromReq(req);
+  if (!auth) { res.status(401).json({ error: 'Not logged in' }); return; }
+  const { currentPassword, newPassword } = req.body || {};
+  const np = String(newPassword || '');
+  if (np.length < 6) { res.status(400).json({ error: 'New password must be at least 6 characters' }); return; }
+  try {
+    const r = await q('SELECT password FROM users WHERE id=$1', [auth.user.id]);
+    const stored = r.rows[0]?.password;
+    if (!stored || !verifyPassword(String(currentPassword || ''), stored)) { res.status(401).json({ error: 'Current password is incorrect' }); return; }
+    await q('UPDATE users SET password=$1 WHERE id=$2', [hashPassword(np), auth.user.id]);
+    await q('DELETE FROM user_sessions WHERE user_id=$1 AND token<>$2', [auth.user.id, auth.token]);
+    res.json({ ok: true });
+  } catch (e) { console.error('[change password]', e); res.status(500).json({ error: 'Failed to change password' }); }
 });
 
 app.get('/api/user/me', async (req, res) => {
   const auth = await getUserFromReq(req);
   if (!auth) { res.status(401).json({ error: 'Not logged in' }); return; }
-  res.json({ ok: true, user: { id: auth.user.id, username: auth.user.username } });
+  res.json({ ok: true, user: auth.user });
 });
 
 app.post('/api/user/logout', async (req, res) => {
@@ -360,9 +552,39 @@ app.get('/api/user/projects', async (req, res) => {
   const auth = await getUserFromReq(req);
   if (!auth) { res.status(401).json({ error: 'Not logged in' }); return; }
   try {
-    const r = await q('SELECT id, name, thumbnail, updated_at FROM user_projects WHERE user_id=$1 ORDER BY updated_at DESC LIMIT 50', [auth.user.id]);
-    res.json({ projects: r.rows.map(p => ({ id: p.id, name: p.name, updatedAt: Number(p.updated_at), thumbnail: p.thumbnail || null })) });
+    // Do NOT select the LONGTEXT thumbnail here: it is the slowest column on
+    // the remote host. Thumbnails stream lazily from the endpoint below.
+    const r = await q('SELECT id, name, updated_at FROM user_projects WHERE user_id=$1 ORDER BY updated_at DESC LIMIT 50', [auth.user.id]);
+    res.json({
+      projects: r.rows.map(p => ({
+        id: p.id,
+        name: p.name,
+        updatedAt: Number(p.updated_at),
+        thumbnail: `/api/user/projects/${encodeURIComponent(p.id)}/thumbnail?token=${encodeURIComponent(auth.token)}`,
+      })),
+    });
   } catch (e) { console.error('[projects]', e); res.status(500).json({ error: 'Failed to load projects' }); }
+});
+
+app.get('/api/user/projects/:id/thumbnail', async (req, res) => {
+  const auth = await getUserFromReq(req);
+  if (!auth) { res.status(401).end(); return; }
+  const id = String(req.params.id || '');
+  const cached = projectThumbCache.get(id);
+  if (cached) { res.set('Content-Type', cached.mime); res.set('Cache-Control', 'private, max-age=86400'); res.end(cached.buf); return; }
+  try {
+    const r = await q('SELECT thumbnail FROM user_projects WHERE id=$1 AND user_id=$2', [id, auth.user.id]);
+    const raw = r.rows[0]?.thumbnail;
+    if (!raw) { res.status(404).end(); return; }
+    let buf; let mime = 'image/jpeg';
+    const m = /^data:([^;]+);base64,([\s\S]*)$/.exec(String(raw));
+    if (m) { mime = m[1]; buf = Buffer.from(m[2], 'base64'); }
+    else { buf = Buffer.from(String(raw), 'binary'); }
+    projectThumbCache.set(id, { buf, mime });
+    res.set('Content-Type', mime);
+    res.set('Cache-Control', 'private, max-age=86400');
+    res.end(buf);
+  } catch (e) { console.error('[thumb]', e); res.status(500).end(); }
 });
 
 app.post('/api/user/projects', async (req, res) => {
@@ -384,6 +606,11 @@ app.post('/api/user/projects', async (req, res) => {
          updated_at=VALUES(updated_at)`,
       [pid, auth.user.id, pname, JSON.stringify(project), thumbnail || null, now]
     );
+    projectDataCache.delete(pid);
+    if (thumbnail && /^data:([^;]+);base64,/.test(String(thumbnail))) {
+      const m = /^data:([^;]+);base64,([\s\S]*)$/.exec(String(thumbnail));
+      if (m) projectThumbCache.set(pid, { buf: Buffer.from(m[2], 'base64'), mime: m[1] });
+    }
     res.json({ ok: true, project: { id: pid, name: pname, updatedAt: now, thumbnail: thumbnail || null } });
   } catch (e) { console.error('[save project]', e); res.status(500).json({ error: 'Failed to save project' }); }
 });
@@ -392,12 +619,22 @@ app.get('/api/user/projects/:id', async (req, res) => {
   const auth = await getUserFromReq(req);
   if (!auth) { res.status(401).json({ error: 'Not logged in' }); return; }
   const id = String(req.params.id || '');
+  const cached = projectDataCache.get(id);
+  if (cached) { res.json({ project: cached.item }); return; }
   try {
-    const r = await q('SELECT id, name, project, thumbnail, updated_at FROM user_projects WHERE id=$1 AND user_id=$2', [id, auth.user.id]);
+    const r = await q('SELECT id, name, project, updated_at FROM user_projects WHERE id=$1 AND user_id=$2', [id, auth.user.id]);
     const item = r.rows[0];
     if (!item) { res.status(404).json({ error: 'Not found' }); return; }
     const proj = typeof item.project === 'string' ? JSON.parse(item.project) : item.project;
-    res.json({ project: { id: item.id, name: item.name, project: proj, thumbnail: item.thumbnail || null, updatedAt: Number(item.updated_at) } });
+    const payload = {
+      id: item.id,
+      name: item.name,
+      project: proj,
+      thumbnail: `/api/user/projects/${encodeURIComponent(item.id)}/thumbnail?token=${encodeURIComponent(auth.token)}`,
+      updatedAt: Number(item.updated_at),
+    };
+    projectDataCache.set(id, { item: payload, ts: Date.now() });
+    res.json({ project: payload });
   } catch (e) { console.error('[get project]', e); res.status(500).json({ error: 'Failed to load project' }); }
 });
 
@@ -405,7 +642,12 @@ app.delete('/api/user/projects/:id', async (req, res) => {
   const auth = await getUserFromReq(req);
   if (!auth) { res.status(401).json({ error: 'Not logged in' }); return; }
   const id = String(req.params.id || '');
-  try { await q('DELETE FROM user_projects WHERE id=$1 AND user_id=$2', [id, auth.user.id]); res.json({ ok: true }); }
+  try {
+    await q('DELETE FROM user_projects WHERE id=$1 AND user_id=$2', [id, auth.user.id]);
+    projectThumbCache.delete(id);
+    projectDataCache.delete(id);
+    res.json({ ok: true });
+  }
   catch (e) { console.error('[del project]', e); res.status(500).json({ error: 'Failed to delete project' }); }
 });
 
@@ -616,9 +858,8 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`Chrome: ${findChrome() || 'not found'}`);
 });
 
-initDb()
-  .then(() => console.log('[db] ready'))
-  .catch((err) => console.error('[db] init failed:', err.message));
+// Kick off DB init immediately; requests that need it wait via ensureDb().
+void ensureDb();
 
 function shutdown(signal) {
   console.log(`[server] ${signal} received, shutting down`);

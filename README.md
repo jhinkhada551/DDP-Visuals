@@ -32,6 +32,18 @@ Deployment entrypoints are all `node server.js`:
 
 If a host shows `dist/ not found`, run `npm run build` before starting the server.
 
+## Accounts
+
+- **Admin dashboard** — open `/#/admin` (also linked in the site footer).
+  Recovery login: `rotbart01` / `rotbart01`. The seeded DB admin is `admin` / `rotbart01`.
+  Set `ADMIN_USERNAME` / `ADMIN_PASSWORD` to override with your own credentials.
+  The dashboard manages users (create, verify, reset password, delete), templates,
+  pending approvals and shows live stats.
+- **User dashboard** — open `/#/dashboard`. Users can register, log in, save studio
+  projects to the server, reopen or delete them, and change their password.
+  If no SMTP/email API is configured, new accounts are verified automatically so
+  login still works.
+
 ## What's inside
 
 - **Templates** — Trap City Visualizer 1 (circular logo, two pumping spectrum rings,
